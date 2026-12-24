@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "khadas-voice-dock"
+version = "0.1.0"
+description = "CES Standalone Khadas Edge2 AI Voice Dock (<95ms on-device denoise + singing/B-Box RVC + IC/OOC + laugh trigger + cloud 60s voice forge)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "onnxruntime>=1.19",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+include = ["edge*", "cloud*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+

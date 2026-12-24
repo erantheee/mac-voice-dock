@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+models/*.onnx
+models/*.rknn
+models/*.pth
+models/*.index
+models/.coreml_cache/
+data/recordings/
+data/custom_voices/
+.env
+.DS_Store

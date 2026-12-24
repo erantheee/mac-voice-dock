@@ -1,0 +1,97 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Voice Dock · Mac 变声台</title>
+<style>
+*{box-sizing:border-box}body{background:#101417;color:#eef5f5;font:15px system-ui;margin:0}main{max-width:830px;padding:5vh 22px;margin:auto}header,.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}small,p,label{color:#a9babb}header{letter-spacing:2px;font-weight:700;color:#8ae4cc}h1{font-size:clamp(28px,5vw,41px);margin:20px 0 10px}section{background:#192125;padding:22px;border-radius:20px;margin:20px 0}button,select{font:inherit;cursor:pointer;color:inherit;border:1px solid #39484d;border-radius:12px;background:#202a30;padding:13px}button:hover,select:hover{border-color:#85e4ca}button.on{background:#163c37;border-color:#7bdfc3;color:#94f9d9}button:disabled{opacity:.45;cursor:default}#start{color:#10251e;background:#89ebc9;font-weight:700;flex:1}#grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}#grid button{padding:17px 5px}#msg{min-height:24px;line-height:1.6;color:#b8ccc9}input{accent-color:#86ebc9;vertical-align:middle}meter{width:100%;height:16px;margin:12px 0}#connection{letter-spacing:0;font-size:13px}p{font-size:13px;line-height:1.6}label{font-size:14px}#source{max-width:100%;font-size:13px;padding:9px}footer{font-size:12px;color:#8ea5a4;margin-top:24px}
+</style><main><header>VOICE DOCK　/　MAC <span id="connection">正在连接…</span></header>
+<div class="row"><h1 id="name">巫妖王</h1><button id="laugh">试听角色笑声</button></div>
+<section><div class="row"><select id="source"><option value="">系统默认麦克风</option></select><label>试听音量 <input type="range" id="vol" min="0" max="90" value="45"></label></div>
+<meter min="0" max="1" id="level" value="0"></meter>
+<div class="row"><button id="start">录 5 秒，自动回放</button><button id="replay" disabled>用当前角色重听</button><button id="live">耳机实时监听</button></div>
+<p id="msg">使用扬声器时请选择录音回放。实时监听前请戴好耳机。</p>
+</section><div class="row"><strong>选择目标声线</strong><button id="dry">对比原声</button></div><div id="grid"></div>
+<footer>48 kHz · 本机处理 · 录音仅存于当前页面内存，关闭页面即清除</footer></main>
+<script>
+const $=id=>document.getElementById(id), labels=['少女','中年女声','老年女声','少年','中年男声','老年男声','巫妖王','地精','流行和声']
+let ws,ctx,gain,node,stream,src,player,mode='',frames=[],raw=[],key='frost_deathlord',dry=false,pending=0,timer,seq=0
+const msg=t=>$('msg').textContent=t
+function update(){
+ $('start').textContent=mode?'停止':'录 5 秒，自动回放'
+ $('source').disabled=$('live').disabled=!!mode
+ $('replay').disabled=!!mode||!raw.length
+ $('laugh').disabled=!!mode&&mode!=='live'
+ $('dry').disabled=!!mode&&mode!=='live'
+ $('dry').textContent=dry?'恢复变声':'对比原声'
+ for(const b of $('grid').children){b.className=b.id===key?'on':'';b.disabled=!!mode&&mode!=='live'}
+}
+function connect(){
+ ws=new WebSocket('ws://'+location.host+'/stream');ws.binaryType='arraybuffer'
+ ws.onclose=()=>{stop();$('connection').textContent='连接断开 · 重试中';setTimeout(connect,1500)}
+ ws.onmessage=e=>{
+  if(typeof e.data==='string'){
+   $('connection').textContent='● 本机引擎已连接'
+   $('grid').replaceChildren()
+   JSON.parse(e.data).roles.forEach((id,i)=>{const b=document.createElement('button');b.id=id;b.textContent=labels[i];b.onclick=()=>{key=id;$('name').textContent=b.textContent;dry=false;ws.send('wet');ws.send(id);update();if(raw.length&&!mode)replay()};$('grid').append(b)})
+   ws.send(key);ws.send(dry?'dry':'wet');update();return
+  }
+  const a=new Float32Array(e.data)
+  if(a.length!==480){play([a]);return}
+  pending=Math.max(0,pending-1)
+  if(mode==='live'){node.port.postMessage(a);return}
+  if(mode==='record'||mode==='render'){
+   frames.push(a)
+   if(mode==='render'&&pending===0){const result=frames.slice(0,raw.length+20);stop();play(result);msg('正在回放 · 选其他角色可用这段录音直接对比。')}
+  }
+ }
+}
+async function audio(){
+ if(!ctx){ctx=new AudioContext({sampleRate:48000,latencyHint:'interactive'});gain=ctx.createGain();gain.connect(ctx.destination);gain.gain.value=$('vol').value/100}
+ await ctx.resume()
+ if(!node){await ctx.audioWorklet.addModule('/mic.js');node=new AudioWorkletNode(ctx,'dock-mic',{outputChannelCount:[1]});node.connect(gain);node.port.onmessage=e=>input(e.data)}
+ if(ws.readyState!==1)throw Error('本机引擎正在重连')
+}
+function play(blocks){
+ if(player)player.stop()
+ const buf=ctx.createBuffer(1,blocks.reduce((n,b)=>n+b.length,0),48000)
+ let i=0;for(const b of blocks){buf.copyToChannel(b,0,i);i+=b.length}
+ player=ctx.createBufferSource();player.buffer=buf;player.connect(gain);player.start()
+}
+function release(){if(src)src.disconnect();src=null;stream?.getTracks().forEach(t=>t.stop());stream=null;node?.port.postMessage(null)}
+function stop(){seq++;clearTimeout(timer);release();mode='';frames=[];pending=0;$('level').value=0;update()}
+function send(a){ws.send(a);pending++}
+function finish(){release();mode='render';for(let i=0;i<20;i++)send(new Float32Array(480));msg('正在处理…');update()}
+function input(a){
+ if(!['live','record'].includes(mode))return
+ $('level').value=Math.min(1,Math.max(...a.map(Math.abs))*3)
+ if(mode==='live'){if(pending<12)send(a);return}
+ raw.push(a);send(a)
+ if(raw.length%20===0)msg('录音中 · '+((500-raw.length)/100).toFixed(1)+' 秒后回放')
+ if(raw.length===500)finish()
+}
+function fail(e){stop();msg(e.name==='NotAllowedError'?'麦克风未授权。请允许此网站访问麦克风，或用 Chrome 打开本页。':e.message)}
+async function begin(m){
+ if(mode){stop();msg('已停止');return}
+ const token=++seq;mode='waiting';update()
+ try{
+  if(player)player.stop()
+  await audio();msg('等待麦克风授权…')
+  const id=$('source').value
+  const mic=await navigator.mediaDevices.getUserMedia({audio:{deviceId:id?{exact:id}:undefined,channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}})
+  if(token!==seq){mic.getTracks().forEach(t=>t.stop());return}
+  stream=mic;src=ctx.createMediaStreamSource(stream)
+  if(m==='record')raw=[]
+  mode=m;update();src.connect(node);devices()
+  msg(m==='live'?'实时监听中 · 断开耳机前请先停止':'正在录音，请说话…')
+  if(m==='record')timer=setTimeout(()=>{if(mode==='record')fail(Error('未收到麦克风信号，请检查输入设备'))},9000)
+ }catch(e){fail(e)}
+}
+async function replay(){try{await audio();if(player)player.stop();mode='render';frames=[];for(const a of raw)send(a);finish()}catch(e){fail(e)}}
+async function devices(){try{const s=$('source'),id=s.value;const ds=await navigator.mediaDevices.enumerateDevices();s.length=1;for(const d of ds)if(d.kind==='audioinput'&&d.label&&d.deviceId!=='default')s.add(new Option(d.label,d.deviceId));s.value=id}catch{}}
+$('vol').oninput=()=>{if(gain)gain.gain.value=$('vol').value/100}
+$('start').onclick=()=>begin('record')
+$('live').onclick=()=>{if(confirm('请先连接耳机，避免扬声器啸叫。已戴好耳机并开始监听？'))begin('live')}
+$('replay').onclick=replay
+$('dry').onclick=()=>{dry=!dry;ws.send(dry?'dry':'wet');update();if(raw.length&&!mode)replay()}
+$('laugh').onclick=async()=>{try{await audio();ws.send('laugh')}catch(e){fail(e)}}
+window.onpagehide=()=>stop()
+navigator.mediaDevices?.addEventListener('devicechange',()=>{if(mode==='live'){stop();msg('音频设备已变化，监听已停止')}devices()})
+devices();connect()
+</script></html>
