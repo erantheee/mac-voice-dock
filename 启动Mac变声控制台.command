@@ -1,7 +1,7 @@
 #!/bin/zsh
 cd "$(dirname "$0")"
 export PYTORCH_ENABLE_MPS_FALLBACK=1
-export OMP_NUM_THREADS=4
+export OMP_NUM_THREADS=1
 
 MPS_PY="/Users/eranthe/Documents/audio/local-vc-bench/seed-vc/.venv/bin/python"
 if [ -x "$MPS_PY" ]; then

@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import wave
 import zipfile
@@ -128,15 +129,41 @@ def synthesize_minimax_32k(mm_key: str, voice_id: str, text: str, emotion: str, 
         method="POST",
         headers={"Authorization": f"Bearer {mm_key}", "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=20.0) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    base_resp = data.get("base_resp") or {}
-    if base_resp.get("status_code", 0) != 0:
-        raise RuntimeError(f"MiniMax error for {voice_id}: {base_resp}")
-    hx = (data.get("data") or {}).get("audio") or ""
-    raw = bytes.fromhex(hx)
-    even = (len(raw) // 2) * 2
-    return np.frombuffer(raw[:even], dtype=np.int16).astype(np.float32) / 32768.0
+    last_err: Exception | None = None
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=25.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            base_resp = data.get("base_resp") or {}
+            code = base_resp.get("status_code", 0)
+            if code == 1002:
+                wait_s = 6.0 * (attempt + 1)
+                print(f"[minimax] RPM rate limit on {voice_id}, sleeping {wait_s:.0f}s (retry {attempt+1}/5)...", flush=True)
+                time.sleep(wait_s)
+                last_err = RuntimeError(f"MiniMax error for {voice_id}: {base_resp}")
+                continue
+            if code != 0:
+                raise RuntimeError(f"MiniMax error for {voice_id}: {base_resp}")
+            hx = (data.get("data") or {}).get("audio") or ""
+            raw = bytes.fromhex(hx)
+            even = (len(raw) // 2) * 2
+            time.sleep(3.2)
+            return np.frombuffer(raw[:even], dtype=np.int16).astype(np.float32) / 32768.0
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                wait_s = 6.0 * (attempt + 1)
+                print(f"[minimax] HTTP 429 on {voice_id}, sleeping {wait_s:.0f}s...", flush=True)
+                time.sleep(wait_s)
+                last_err = exc
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            wait_s = 4.0 * (attempt + 1)
+            print(f"[minimax] Transient error on {voice_id} ({exc}), sleeping {wait_s:.0f}s...", flush=True)
+            time.sleep(wait_s)
+            last_err = exc
+            continue
+    raise last_err or RuntimeError(f"MiniMax failed after retries for {voice_id}")
 
 
 def build_role_dataset(mm_key: str, slot_id: str, spec: Dict[str, object]) -> Tuple[Path, float, float]:

@@ -52,6 +52,7 @@ _DEDICATED_MIC_KEYWORDS = (
     "usb mic",
 )
 _HEADSET_KEYWORDS = ("airpods", "headphone", "headset", "earphone", "beats", "wh-1000", "bose", "usb-c", "耳机")
+_BLUETOOTH_HEADSET_KEYWORDS = ("airpods", "beats", "wh-1000", "wf-1000", "bose", "buds", "freebuds", "耳夹")
 _VIRTUAL_KEYWORDS = ("blackhole", "loopback", "vb-cable", "soundflower")
 _PHONE_MIC_KEYWORDS = ("iphone", "huawei", "mate", "continuity")
 
@@ -293,7 +294,7 @@ def list_macos_input_names() -> Tuple[str, ...]:
 
 
 def set_macos_default_input(device_name: str) -> bool:
-    sw = shutil.which("SwitchAudioSource")
+    sw = _switch_audio_bin()
     if not sw or not device_name:
         return False
     try:
@@ -303,6 +304,36 @@ def set_macos_default_input(device_name: str) -> bool:
         return rc == 0
     except Exception:
         return False
+
+
+def is_bluetooth_headset_name(name: str) -> bool:
+    low = (name or "").lower()
+    return any(k in low for k in _BLUETOOTH_HEADSET_KEYWORDS)
+
+
+def release_bluetooth_hfp_input(inputs: List[MacAudioDevice], current_sys_in: str = "") -> str:
+    """If macOS system Default Input is a Bluetooth headset (e.g. AirPods Pro @ 24kHz HFP),
+    automatically switch system Default Input to the built-in Mac mic or USB dedicated mic.
+
+    Keeping macOS Default Input off Bluetooth headsets prevents CoreAudio from activating
+    narrowband HFP/SCO telephony mode, keeping AirPods/XM6 in full 48kHz A2DP stereo and
+    avoiding ~80% `coreaudiod` resampling CPU spikes.
+    """
+    cur = current_sys_in or get_macos_default_input_name()
+    if not cur or "blackhole" in cur.lower() or not is_bluetooth_headset_name(cur):
+        return ""
+    # Prefer built-in Mac mic first (zero external wireless handshake), then dedicated USB mic
+    candidates = [d for d in inputs if d.is_builtin_mic and not d.is_virtual]
+    if not candidates:
+        candidates = [d for d in inputs if d.is_dedicated_mic and not d.is_virtual]
+    if not candidates:
+        candidates = [d for d in inputs if not d.is_virtual and not d.is_headset and not is_bluetooth_headset_name(d.name)]
+    if not candidates:
+        return ""
+    target_name = candidates[0].name
+    if set_macos_default_input(target_name):
+        return target_name
+    return ""
 
 
 class CoreAudioDuplexRunner:

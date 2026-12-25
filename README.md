@@ -17,7 +17,8 @@
 
 ```bash
 export PYTORCH_ENABLE_MPS_FALLBACK=1
-export OMP_NUM_THREADS=4
+export OMP_NUM_THREADS=1
+python3 scripts/sync_rvc_models.py --repo erantheee/mac-voice-dock
 python -m edge.server --host 127.0.0.1 --port 8080
 ```
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import numpy as np
 
-from edge.coreaudio_duplex import MacAudioDevice, select_mac_io
+from edge.coreaudio_duplex import MacAudioDevice, release_bluetooth_hfp_input, select_mac_io
 from edge.dsp_pipeline import EdgeVoicePipeline
 from edge.emotion_engine import (
     EmotionEngine,
@@ -230,3 +230,76 @@ def test_mac_onnx_rvc_worker_streaming_and_utterance_conversion():
         assert float(np.max(np.abs(streamed))) > 0.01
     finally:
         worker.close()
+
+
+def test_cross_mic_rvc_pitch_invariance_and_bluetooth_hfp_release(monkeypatch):
+    import edge.coreaudio_duplex as cad
+
+    switched = []
+    monkeypatch.setattr(cad, "set_macos_default_input", lambda name: (switched.append(name) or True))
+
+    inputs = [
+        MacAudioDevice(index=1, name="Eran的AirPods Pro", max_in=1, max_out=2, default_sr=24000.0, is_default_in=True),
+        MacAudioDevice(index=2, name="MacBook Air麦克风", max_in=1, max_out=0, default_sr=48000.0),
+        MacAudioDevice(index=3, name="“Eran‘s HUAWEI Mate XT”的麦克风", max_in=1, max_out=0, default_sr=48000.0),
+    ]
+    released = release_bluetooth_hfp_input(inputs, current_sys_in="Eran的AirPods Pro")
+    assert released == "MacBook Air麦克风"
+    assert switched == ["MacBook Air麦克风"]
+
+    # Must NEVER touch system input if user explicitly set BlackHole 2ch for WeChat/Discord
+    switched.clear()
+    assert release_bluetooth_hfp_input(inputs, current_sys_in="BlackHole 2ch") == ""
+    assert switched == []
+
+    # Verify RVC semitone transposition is 100% invariant even if a wireless mic misdetects female F0 as 159Hz
+    pipe = EdgeVoicePipeline(sample_rate=48000)
+    pipe.neural_slots = {"husband_custom", "frost_deathlord", "man_elder", "goblin"}
+    pipe.set_speaker_profile("female")
+
+    # Simulate clean Mac mic (212 Hz) vs compressed wireless mic (159 Hz)
+    pipe.speaker_f0_hz = 212.0
+    pipe._speaker_base_frames.extend([212.0] * 30)
+    keys_mac_mic = {sid: pipe.compute_neural_rvc_key(sid) for sid in ("husband_custom", "frost_deathlord", "man_elder", "goblin")}
+
+    pipe.speaker_f0_hz = 159.4
+    pipe._speaker_base_frames.clear()
+    pipe._speaker_base_frames.extend([159.4] * 80)
+    keys_wireless_mic = {sid: pipe.compute_neural_rvc_key(sid) for sid in ("husband_custom", "frost_deathlord", "man_elder", "goblin")}
+
+    assert keys_mac_mic == keys_wireless_mic
+    assert keys_mac_mic["husband_custom"] == -10
+    assert keys_mac_mic["frost_deathlord"] == -10
+    assert keys_mac_mic["man_elder"] == -8
+    assert keys_mac_mic["goblin"] == 10  # female bank goblin (+10st pure pitch shift; male bank = +7st)
+
+
+def test_rnnoise_vad_gate_blocks_ambient_noise_from_rvc_hallucinations():
+    sr = 48000
+    vc_inputs = []
+
+    def _spy_vc(audio_48k, slot, _emo, _shift_st, _formant):
+        vc_inputs.append(audio_48k.copy())
+        return audio_48k
+
+    pipe = EdgeVoicePipeline(sample_rate=sr, vc_fn=_spy_vc)
+    pipe.neural_slots = {"husband_custom"}
+    pipe.active_slot_id = "husband_custom"
+    pipe.set_denoise_enabled(True)
+
+    # Feed 400ms of broadband room/mic noise (in_rms ~0.008): RVC input MUST remain strictly gated to 0.0
+    rng = np.random.default_rng(123)
+    noise = rng.normal(0.0, 0.008, size=480 * 40).astype(np.float32)
+    for k in range(40):
+        _ = pipe.process_block(noise[k * 480 : (k + 1) * 480])
+    steady_noise_rms = max(float(np.sqrt(np.mean(b ** 2))) for b in vc_inputs[5:])
+    assert steady_noise_rms == 0.0, f"Ambient noise leaked into RVC ({steady_noise_rms}), risking ContentVec hallucinations!"
+
+    # Feed voiced harmonic speech + noise: gate MUST open cleanly
+    vc_inputs.clear()
+    t = np.arange(480 * 25, dtype=np.float32) / sr
+    speech = (0.16 * np.sin(2.0 * np.pi * 210.0 * t) + 0.08 * np.sin(2.0 * np.pi * 420.0 * t)).astype(np.float32)
+    for k in range(25):
+        _ = pipe.process_block(speech[k * 480 : (k + 1) * 480])
+    voiced_rms = max(float(np.sqrt(np.mean(b ** 2))) for b in vc_inputs[5:])
+    assert voiced_rms > 0.05

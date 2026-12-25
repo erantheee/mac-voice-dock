@@ -30,6 +30,165 @@ import numpy as np
 
 from edge.rubberband_shifter import RubberBandStream
 
+try:
+    from pyrnnoise import RNNoise as _PyrnnoiseEngine
+except Exception:  # pragma: no cover - optional fallback when pyrnnoise is absent
+    _PyrnnoiseEngine = None  # type: ignore[assignment]
+
+
+# Deterministic, microphone-invariant semitone transposition table (`f0_up_key`) for neural RVC v2 slots.
+# Indexed by `speaker_profile` ("female" ~210Hz | "male" ~125Hz) -> `slot_id`.
+# Prevents wireless/phone/Bluetooth mics from misdetecting speaker F0 (e.g. 159Hz instead of 210Hz)
+# and drifting character pitch into shrill or inconsistent registers across different input devices.
+DETERMINISTIC_RVC_SEMITONES: Dict[str, Dict[str, int]] = {
+    "female": {
+        "husband_custom": -10,   # 北欧式的简单 (8769 golden benchmark: -10st from ~210Hz -> ~118Hz)
+        "frost_deathlord": -10,  # 巫妖王 · 冰冠双魂 (lich_king_30e_330s.pth ~118Hz)
+        "man_elder": -8,         # 老者 · 沧桑老头 (man_elder_25e_225s.pth ~132Hz 沉稳老年男声)
+        "man_middle": -11,       # 中年 · 冷峻低沉男 (man_middle_30e_420s.pth 实测 110.9Hz)
+        "man_young": 2,          # 少年 · 清澈正太 (man_young_30e_360s.pth 实测 233.6Hz)
+        "goblin_male": 7,        # 男地精 (goblin_20e_160s.pth 1.5-4kHz 49.6% 原版尖利鼻音区)
+        "goblin_female": 10,     # 女地精 (~374Hz 纯音高上移，不加额外 EQ 染色)
+        "girl_young": 6,         # 少女 · 萝莉音 (girl_young_30e_420s.pth 实测 304.9Hz)
+        "woman_middle": 1,       # 熟女 · 御姐音 (woman_middle_30e_420s.pth 实测 231.5Hz)
+        "woman_elder": -1,       # 老妪 · 慈祥老奶 (woman_elder_30e_510s.pth 实测 193.5Hz)
+    },
+    "male": {
+        "husband_custom": 0,
+        "frost_deathlord": -1,
+        "man_elder": 1,
+        "man_middle": -2,
+        "man_young": 11,
+        "goblin_male": 11,
+        "goblin_female": 13,
+        "girl_young": 12,
+        "woman_middle": 10,
+        "woman_elder": 7,
+    },
+}
+
+
+class RealtimeRnnoiseVad:
+    """Real-time 48kHz RNNoise neural denoiser + hysteresis speech VAD gate.
+
+    Eliminates RVC `ContentVec` phonetic hallucinations ("人物胡言乱语") during ambient noise,
+    breathing, keyboard clicks, and wireless mic hiss, while preserving:
+    - Crisp Chinese unvoiced initials (`s/sh/x/q/t/k`) via subtle dry-air blend during active speech,
+    - Sustained sung vowels (via harmonic periodicity hold so RNNoise never fades out long notes).
+    """
+
+    def __init__(self, sample_rate: int = 48000) -> None:
+        self.sr = sample_rate
+        self._rnn = _PyrnnoiseEngine(sample_rate=sample_rate) if (_PyrnnoiseEngine is not None and sample_rate == 48000) else None
+        self._rem = np.zeros(0, dtype=np.float32)
+        self.last_vad_prob: float = 0.0
+        self._hangover_blocks: int = 0
+        self._speech_env: float = 0.0
+
+    def reset(self) -> None:
+        self._rem = np.zeros(0, dtype=np.float32)
+        self.last_vad_prob = 0.0
+        self._hangover_blocks = 0
+        self._speech_env = 0.0
+
+    def process(
+        self,
+        x_hp: np.ndarray,
+        enabled: bool = False,
+        periodic_voiced: bool = False,
+    ) -> tuple[np.ndarray, float, bool]:
+        """Return `(speech_48k, speech_gate_env, is_speaking)` matching `len(x_hp)`.
+
+        - `enabled=False` (实时降噪: 关闭): 100% raw unmodified `x_hp` waveform during speech (preserving full vocal rasp,
+          throat grit & sibilants), while still using RNNoise VAD probability purely as a non-speech silence detector so
+          idle background hiss never triggers RVC "胡言乱语".
+        - `enabled=True` (实时降噪: 开启): Applies RNNoise neural waveform noise subtraction during speech + strict VAD gate.
+        """
+        n = len(x_hp)
+        if n == 0:
+            return x_hp, 0.0, False
+        raw_rms = float(np.sqrt(np.mean(x_hp * x_hp)) + 1e-8)
+
+        denoised = x_hp
+        vad_prob = 0.0
+        if self._rnn is not None:
+            buf = np.concatenate((self._rem, x_hp)) if len(self._rem) else x_hp
+            n_full = (len(buf) // 480) * 480
+            if n_full > 0:
+                head = buf[:n_full]
+                self._rem = buf[n_full:].copy()
+                i16 = np.clip(head * 32767.0, -32768.0, 32767.0).astype(np.int16)[None, :]
+                probs: List[float] = []
+                outs: List[np.ndarray] = []
+                for p_arr, out_i16 in self._rnn.denoise_chunk(i16):
+                    probs.append(float(np.asarray(p_arr).reshape(-1)[0]))
+                    if enabled:
+                        outs.append(out_i16[0].astype(np.float32) / 32768.0)
+                if probs:
+                    vad_prob = max(probs)
+                if enabled and outs:
+                    rnn_out = np.concatenate(outs)
+                    if len(rnn_out) == n:
+                        denoised = rnn_out
+                    elif len(rnn_out) > n:
+                        denoised = rnn_out[-n:]
+                    else:
+                        denoised = np.concatenate((x_hp[: n - len(rnn_out)], rnn_out))
+            else:
+                self._rem = buf.copy()
+                vad_prob = self.last_vad_prob
+        else:
+            vad_prob = 1.0 if raw_rms >= 0.010 else 0.0
+
+        self.last_vad_prob = vad_prob
+        den_rms = float(np.sqrt(np.mean(denoised * denoised)) + 1e-8) if enabled else raw_rms
+
+        if enabled:
+            # Strict neural speech gate + RNNoise waveform subtraction for noisy rooms
+            voice_detected = (
+                (vad_prob >= 0.44 and den_rms >= 0.0018)
+                or (vad_prob >= 0.30 and den_rms >= 0.0055)
+                or periodic_voiced
+            )
+            hangover_len = 24
+        else:
+            # Denoise OFF: pure raw waveform passthrough on any speech; only gate idle background noise floor
+            voice_detected = (
+                (vad_prob >= 0.28 and raw_rms >= 0.0025)
+                or raw_rms >= 0.012
+                or periodic_voiced
+            )
+            hangover_len = 26
+
+        if voice_detected:
+            self._hangover_blocks = hangover_len
+        elif self._hangover_blocks > 0:
+            self._hangover_blocks -= max(1, n // 480)
+
+        is_speaking = voice_detected or (self._hangover_blocks > 0 and raw_rms >= 0.0016)
+        target_env = 1.0 if is_speaking else 0.0
+        alpha = 0.78 if target_env > self._speech_env else 0.24
+        prev_env = self._speech_env
+        self._speech_env = (1.0 - alpha) * prev_env + alpha * target_env
+        if self._speech_env < 0.015 and not is_speaking:
+            self._speech_env = 0.0
+
+        if not enabled:
+            # 100% untouched dry voice waveform during speech (zero RNNoise rasp/sibilant loss!)
+            clean_blend = x_hp
+        elif periodic_voiced and den_rms < 0.65 * raw_rms:
+            clean_blend = (0.35 * denoised + 0.65 * x_hp).astype(np.float32)
+        elif is_speaking:
+            clean_blend = (0.78 * denoised + 0.22 * x_hp).astype(np.float32)
+        else:
+            clean_blend = denoised
+
+        if prev_env == 0.0 and self._speech_env == 0.0:
+            return np.zeros(n, dtype=np.float32), 0.0, False
+
+        ramp = np.linspace(prev_env, self._speech_env, n, dtype=np.float32)
+        return (clean_blend * ramp).astype(np.float32), self._speech_env, is_speaking
+
 
 def estimate_f0_yin(
     x: np.ndarray,
@@ -255,10 +414,10 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     "husband_custom": VoiceSlot(
         slot_id="husband_custom",
         name="🎙️ 专属RVC · 北欧式的简单",
-        gender_group="shared",
-        pitch_semitones=-6.0,
-        male_pitch_semitones=0.0,
-        target_f0_hz=132.0,
+        gender_group="male",
+        pitch_semitones=-8.0,
+        male_pitch_semitones=-2.0,
+        target_f0_hz=132.0 * 2 ** (-2 / 12),
         formant_scale=0.86,
         chest_cut_hz=80.0,
         body_hz=155.0,
@@ -591,15 +750,19 @@ class EdgeVoicePipeline:
             for k, v in DEFAULT_SLOTS.items()
         }
         self.gender_bank: str = "female"   # "female" (少女/熟女/老妪) | "male" (少年/叔音/老者)
+        self.speaker_profile: str = "female"  # "female" (~210Hz) | "male" (~125Hz): locks cross-mic consistent pitch!
+        self.denoise_enabled: bool = False    # Standalone RNNoise waveform denoise toggle (OFF = 100% raw vocal rasp into RVC)
+        self.rnnoise_vad = RealtimeRnnoiseVad(sample_rate)
         self.active_slot_id: str = "girl_young"
         self._dsp_lock = threading.RLock()
         self.custom_sts_enabled: bool = False  # True = stream utterances through ElevenLabs STS
         self.neural_slots: set[str] = set()    # Slots backed by real RK3588 NPU RVC models
         self.denoise_strength: float = 0.94
-        self.gate_floor_linear: float = 10.0 ** (-36.0 / 20.0)
+        self.gate_floor_linear: float = 10.0 ** (-48.0 / 20.0)
         self.input_preamp: float = 1.8
         self.output_gain: float = 0.65
         self._gate_env: float = 0.0
+        self._quiet_gain = 1.0
         self.speaker_f0_hz: float = 0.0
         self.speaker_gender: str = "检测中"
         self.applied_shift_st: float = 0.0
@@ -648,6 +811,8 @@ class EdgeVoicePipeline:
         self._deess_hp_b, self._deess_hp_a = _biquad_highpass_coeffs(2500.0, sample_rate)
         self._deess_zi = np.zeros(2, dtype=np.float64)
         self._deess_gain: float = 1.0
+        self._soft_b, self._soft_a = _biquad_peaking_coeffs(3600., .95, -2.4, sample_rate)
+        self._soft_zi = np.zeros(2, dtype=np.float64)
         self._air_lp_b, self._air_lp_a = _biquad_lowpass_coeffs(7400.0, sample_rate)
         self._air_lp_zi = np.zeros(2, dtype=np.float64)
 
@@ -672,18 +837,18 @@ class EdgeVoicePipeline:
             frost_deathlord=111,
             goblin=325,
             pop_harmony=207,
-            husband_custom=132,
+            husband_custom=132 * 2 ** (-2 / 12),
         )
         # Natural RVC v2 training F0 centers (Hz) for melody-preserving neural semitone transposition
         self._rvc_registers = dict(
             goblin=296.0,
-            husband_custom=120.0,
+            husband_custom=120.0 * 2 ** (-2 / 12),
             frost_deathlord=120.0,
-            girl_young=305.0,
-            woman_middle=215.0,
-            woman_elder=195.0,
-            man_young=236.0,
-            man_middle=116.0,
+            girl_young=304.9,
+            woman_middle=231.5,
+            woman_elder=193.5,
+            man_young=233.6,
+            man_middle=110.9,
             man_elder=175.2,
         )
         self._speaker_base_frames: deque[float] = deque(maxlen=240)
@@ -763,6 +928,17 @@ class EdgeVoicePipeline:
         if cur is None or cur.gender_group != self.gender_bank:
             self.active_slot_id = "man_young" if self.gender_bank == "male" else "girl_young"
 
+    def set_speaker_profile(self, profile: str) -> None:
+        """Explicitly lock speaker baseline ('female' ~210Hz or 'male' ~125Hz) so all microphones produce identical pitch."""
+        self.speaker_profile = "male" if str(profile).lower() == "male" else "female"
+        self._rvc_locked_keys.clear()
+        self._pitch_frames.clear()
+        self._shift = None
+
+    def set_denoise_enabled(self, enabled: bool) -> None:
+        self.denoise_enabled = bool(enabled)
+        self.rnnoise_vad.reset()
+
     def _inject_demo_laugh_clips(self) -> None:
         """Load real pre-synthesized 48kHz ElevenLabs WAV laugh clips."""
         import os
@@ -839,6 +1015,10 @@ class EdgeVoicePipeline:
             if rms >= self.gate_floor_linear
             else float(np.clip((rms / self.gate_floor_linear) ** 2.2 * 0.08, 0.015, 0.25))
         )
+        # Gentle expansion of low-level room sound, fast recovery for speech.
+        quiet = .70 + .30 * min(1., max(0., (rms - .014) / .018))
+        self._quiet_gain += (.90 if quiet > self._quiet_gain else .065) * (quiet - self._quiet_gain)
+        target_g *= self._quiet_gain
         alpha = 0.55 if target_g > self._gate_env else 0.12
         prev_env = self._gate_env
         self._gate_env = (1.0 - alpha) * prev_env + alpha * target_g
@@ -906,7 +1086,7 @@ class EdgeVoicePipeline:
         if slot.sub_octave_mix > 0.01:
             # User-approved commit 47ab510 Blizzard Lich King recipe:
             # crisp 3.5kHz consonant articulation + 150Hz chest resonance + -0.35st dual-soul layer
-            pb, pa = _biquad_peaking_coeffs(3500.0, 1.2, 5.0, self.sr)
+            pb, pa = _biquad_peaking_coeffs(3500.0, 1.2, 2.0, self.sr)
             y, self._lich_pres_zi = _biquad_filter(y, pb, pa, self._lich_pres_zi)
             lb, la = _biquad_peaking_coeffs(150.0, 1.1, 2.5, self.sr)
             y, self._lich_chest_zi = _biquad_filter(y, lb, la, self._lich_chest_zi)
@@ -916,7 +1096,7 @@ class EdgeVoicePipeline:
         if eff_reverb > 0.01:
             y = self.hall_reverb.process(y, min(0.34, eff_reverb * (0.9 + 0.2 * emotion_boost)))
 
-        return (0.92 * np.tanh(y * (1.0 + 0.18 * emotion_boost))).astype(np.float32)
+        return (0.92 * np.tanh(y * (1.45 + 0.20 * emotion_boost))).astype(np.float32)
 
     def _update_speaker_f0(self, x: np.ndarray) -> None:
         n = len(x)
@@ -943,37 +1123,28 @@ class EdgeVoicePipeline:
         """Return target RVC F0 center (Hz), raising `goblin` to 352Hz (+9st from ~210Hz) in female bank."""
         if slot_id == "goblin" and self.gender_bank == "female":
             return 352.0
+        if slot_id == "man_elder":
+            return 132.0
         return float(self._rvc_registers.get(slot_id, float(self._registers.get(slot_id, 200.0))))
 
     def compute_neural_rvc_key(self, slot_id: str) -> int:
-        """Compute stable, melody-preserving integer `f0_up_key` for a neural RVC `.pth` slot.
+        """Return deterministic, 100% microphone-invariant integer `f0_up_key` for neural RVC `.pth` slots.
 
-        Locks the speaker's baseline register with 3.8st hysteresis so singing high or low notes
-        preserves 100% of the sung melody instead of flattening pitch toward a fixed center.
+        Uses `self.speaker_profile` ("female" vs "male") rather than noisy live mic YIN F0 estimates,
+        guaranteeing identical character pitch and timbre across built-in mics, USB mics, phone mics, and headsets,
+        while preserving 100% of sung melody intervals.
         """
-        target_hz = self.target_rvc_f0_hz(slot_id)
-        if len(self._speaker_base_frames) >= 8:
-            base_hz = float(np.median(self._speaker_base_frames))
-        elif self.speaker_f0_hz >= 75.0:
-            base_hz = float(self.speaker_f0_hz)
+        prof = "male" if self.speaker_profile == "male" else "female"
+        table = DETERMINISTIC_RVC_SEMITONES[prof]
+        if slot_id == "goblin":
+            lookup_key = "goblin_female" if self.gender_bank == "female" else "goblin_male"
         else:
-            base_hz = 210.0  # Default female baseline until mic detects male/female speaker F0
-        raw_st = float(np.clip(12.0 * math.log2(max(target_hz, 65.0) / max(base_hz, 65.0)), -12.0, 12.0))
-        if slot_id == "goblin" and self.gender_bank == "female":
-            # Ensure female goblin always pitches unmistakably higher (+9..+12st) even from lower vocal frames
-            raw_st = float(np.clip(raw_st, 9.0, 12.0))
-        prev_key = self._rvc_locked_keys.get(slot_id)
-        if prev_key is None:
-            key = int(round(raw_st))
-            if len(self._speaker_base_frames) >= 8:
-                self._rvc_locked_keys[slot_id] = key
-            return key
-        # Update locked transposition only if long-term speaker baseline moved by >= 3.8 semitones (different speaker gender)
-        if len(self._speaker_base_frames) >= 60 and abs(raw_st - prev_key) >= 3.8:
-            key = int(round(raw_st))
-            self._rvc_locked_keys[slot_id] = key
-            return key
-        return prev_key
+            lookup_key = slot_id
+        if lookup_key in table:
+            return int(table[lookup_key])
+        base_hz = 125.0 if prof == "male" else 210.0
+        target_hz = self.target_rvc_f0_hz(slot_id)
+        return int(round(np.clip(12.0 * math.log2(max(target_hz, 65.0) / base_hz), -12.0, 12.0)))
 
     def _compute_adaptive_shift(self, slot: VoiceSlot, n_samples: int) -> tuple[float, float]:
         # Exact Dec 24 Khadas cross-speaker register convergence:
@@ -991,16 +1162,20 @@ class EdgeVoicePipeline:
                 self._profile(slot)
         target = self._registers.get(sid, slot.target_f0_hz)
         base_st = slot.pitch_semitones
+        prof_min_hz, prof_max_hz, prof_default_hz = (
+            (85.0, 168.0, 125.0) if self.speaker_profile == "male" else (172.0, 275.0, 210.0)
+        )
         if target and len(self._pitch_frames) >= 3:
-            center = float(np.median(self._pitch_frames))
+            center = float(np.clip(np.median(self._pitch_frames), prof_min_hz, prof_max_hz))
             goal = max(-20.0, min(22.0, 12.0 * math.log2(target / center)))
             if self._shift is None:
                 self._shift = goal
             elif abs(goal - self._shift) > 0.16:
                 self._shift += max(-0.85, min(0.85, 0.16 * (goal - self._shift)))
             base_st = self._shift
-        elif target and self.speaker_f0_hz >= 72.0:
-            base_st = max(-20.0, min(22.0, 12.0 * math.log2(target / self.speaker_f0_hz)))
+        elif target:
+            ref_hz = float(np.clip(self.speaker_f0_hz, prof_min_hz, prof_max_hz)) if self.speaker_f0_hz >= 72.0 else prof_default_hz
+            base_st = max(-20.0, min(22.0, 12.0 * math.log2(target / ref_hz)))
 
         base_st += self._cur_wound_pitch
         total_tremor = min(0.65, slot.age_tremor + self._cur_wound_tremor)
@@ -1096,7 +1271,7 @@ class EdgeVoicePipeline:
             bb, ba = _biquad_peaking_coeffs(slot.body_hz, 1.25, slot.body_gain_db, self.sr)
             y, _ = _biquad_filter(y, bb, ba, np.zeros(2, dtype=np.float64))
         if slot.sub_octave_mix > 0.01:
-            pb, pa = _biquad_peaking_coeffs(3500.0, 1.2, 4.5, self.sr)
+            pb, pa = _biquad_peaking_coeffs(3500.0, 1.2, 0.5, self.sr)
             y, _ = _biquad_filter(y, pb, pa, np.zeros(2, dtype=np.float64))
             soul_rb = RubberBandStream(self.sr, finer_r3=False)
             soul_chunks = []
@@ -1113,6 +1288,8 @@ class EdgeVoicePipeline:
         if eff_tremor > 0.015:
             t_idx = np.arange(len(y), dtype=np.float32)
             y = (y * (1.0 + (0.16 * eff_tremor) * np.sin(2.0 * math.pi * 5.1 * t_idx / self.sr))).astype(np.float32)
+        if slot.slot_id not in self.neural_slots:
+            y, _ = _biquad_filter(y, self._soft_b, self._soft_a, np.zeros(2))
         return np.clip(y, -0.92, 0.92).astype(np.float32)
 
     def process_block(self, pcm_in: np.ndarray) -> np.ndarray:
@@ -1121,6 +1298,7 @@ class EdgeVoicePipeline:
 
     def _tame_piercing_highs(self, y: np.ndarray) -> np.ndarray:
         """Dynamic >2.5kHz de-esser & anti-howl resonance clamp: transparent on normal speech, clamps loud high-freq screech."""
+        y, self._soft_zi = _biquad_filter(y, self._soft_b, self._soft_a, self._soft_zi)
         hi_band, self._deess_zi = _biquad_filter(y, self._deess_hp_b, self._deess_hp_a, self._deess_zi)
         hi_rms = float(np.sqrt(np.mean(hi_band * hi_band)) + 1e-8)
         full_rms = float(np.sqrt(np.mean(y * y)) + 1e-8)
@@ -1140,20 +1318,30 @@ class EdgeVoicePipeline:
         x_raw = np.asarray(pcm_in, dtype=np.float32)
         n = len(x_raw)
         self._step_wound_smoothing()
-        # 1. Strip <70Hz mic breath-plosives / DC offset BEFORE preamp
+        # 1. Strip <70Hz mic breath-plosives / DC offset BEFORE RNNoise & preamp
         x_hp, self._dc_hp_zi = _biquad_filter(x_raw, self._dc_hp_b, self._dc_hp_a, self._dc_hp_zi)
-        # 2. Smooth loud-input auto-leveler prevents shouting / high notes from slamming into harsh tanh harmonics
-        blk_pk = float(np.max(np.abs(x_hp))) if n else 0.0
+
+        # 2. Detect strong harmonic vocal periodicity (protects sustained singing notes) & run RNNoise + Speech VAD gate
+        hp_rms = float(np.sqrt(np.mean(x_hp * x_hp))) if n else 0.0
+        self._update_speaker_f0(x_hp)
+        periodic_voiced = bool(hp_rms >= 0.030 and self._pitch_gap == 0 and 75.0 <= self.speaker_f0_hz <= 440.0)
+        x_denoised, speech_env, is_speaking = self.rnnoise_vad.process(
+            x_hp,
+            enabled=self.denoise_enabled,
+            periodic_voiced=periodic_voiced,
+        )
+
+        # 3. Smooth loud-input auto-leveler prevents shouting / high notes from slamming into harsh tanh harmonics
+        blk_pk = float(np.max(np.abs(x_denoised))) if n else 0.0
         atk = 0.68 if blk_pk > self._in_peak_env else 0.06
         prev_pk = self._in_peak_env
         self._in_peak_env = (1.0 - atk) * prev_pk + atk * max(blk_pk, 0.12)
         g_start = min(self.input_preamp, 0.68 / max(0.38, prev_pk))
         g_end = min(self.input_preamp, 0.68 / max(0.38, self._in_peak_env))
         g_ramp = np.linspace(g_start, g_end, n, dtype=np.float32) if abs(g_end - g_start) > 1e-3 else g_end
-        x = (np.tanh(x_hp * g_ramp * 1.12) * 0.88).astype(np.float32)
-        clean_ooc = self._denoise_nearfield(x)
+        x = (np.tanh(x_denoised * g_ramp * 1.12) * 0.88).astype(np.float32)
+        clean_ooc = self._denoise_nearfield(x) if not self.denoise_enabled else x
         transients, _ = self.bbox.process(x)
-        self._update_speaker_f0(clean_ooc)
 
         slot = self.active_slot
         laugh_active = self.laugh_mixer.is_laughing
@@ -1198,8 +1386,10 @@ class EdgeVoicePipeline:
             lead = self.pitch_shifter.process(clean_ooc, shift_st, formant_scale=formant)
             voiced = self.pop_harmony.process(lead, slot.harmony_mix)
         elif self._vc_fn is not None:
-            # Feed un-gated `x` into neural RVC (exact 8769 behavior) so quiet Chinese initials (s/sh/x/t/k) are never chopped!
-            vc_in = x if slot.slot_id in self.neural_slots else clean_ooc
+            # Feed RNNoise-cleaned & speech-gated `x` into neural RVC:
+            # non-speech ambient noise is strictly 0.0 (eliminating RVC "胡言乱语" hallucinations),
+            # while active speech retains crisp Chinese initials via RealtimeRnnoiseVad's dry-air blend.
+            vc_in = (x if (is_speaking or speech_env > 0.0) else np.zeros(n, dtype=np.float32)) if slot.slot_id in self.neural_slots else clean_ooc
             voiced = self._vc_fn(vc_in, slot, emotion_boost, shift_st, formant)
         else:
             voiced = self.pitch_shifter.process(clean_ooc, shift_st, formant_scale=formant)
@@ -1209,7 +1399,10 @@ class EdgeVoicePipeline:
             ic_voice = np.clip(ic_voice + transients * (0.30 * slot.transient_boost), -0.95, 0.95).astype(np.float32)
         if slot.slot_id not in self.neural_slots:
             ic_voice = self._match_laugh(ic_voice, slot.slot_id)
-        ic_voice = self._tame_piercing_highs(ic_voice)
+        # Preserve 100% of neural RVC .pth high-frequency timbre (e.g. Goblin 1.5-4kHz nasal bite) on headphones;
+        # only engage anti-howl high-frequency clamp on DSP slots or open laptop speakers!
+        if slot.slot_id not in self.neural_slots or self.suppress_vad_when_playing_speakers:
+            ic_voice = self._tame_piercing_highs(ic_voice)
 
         if has_sts:
             ic_voice = sts_audio

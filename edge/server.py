@@ -44,6 +44,7 @@ from edge.coreaudio_duplex import (
     list_macos_output_names,
     reconnect_paired_phone_bluetooth,
     reinit_portaudio_devices,
+    release_bluetooth_hfp_input,
     select_mac_io,
     set_macos_default_input,
 )
@@ -158,7 +159,13 @@ TOUCH_UI_HTML = """<!doctype html>
       <button id="micOnboardBtn" class="act" onclick="setMicSrc('auto')">🎤 专用/板载麦</button>
       <button id="micHeadsetBtn" class="act" onclick="setMicSrc('headset')">🎧 临时用耳机麦</button>
     </div>
-    <div style="margin-top:8px;font-size:12px;color:var(--mut);">目标角色分组（连续环境降噪由麦克风硬件 DSP 负责，端侧仅做轻门限保齿音）</div>
+    <div style="margin-top:8px;font-size:12px;color:var(--mut);">本人声底锁定与独立降噪开关（降噪关闭时 100% 保留嗓音沙哑颗粒感；环境嘈杂时可单独开启降噪）</div>
+    <div class="row" style="margin-top:5px;">
+      <button id="spkFemaleBtn" type="button" class="act sel" onclick="setSpeakerProfile('female')">🗣️ 我是女声</button>
+      <button id="spkMaleBtn" type="button" class="act" onclick="setSpeakerProfile('male')">🗣️ 我是男声</button>
+      <button id="denoiseBtn" type="button" class="act" onclick="toggleDenoise()">🧼 实时降噪: 关闭</button>
+    </div>
+    <div style="margin-top:8px;font-size:12px;color:var(--mut);">目标角色分组</div>
     <div class="row" style="margin-top:5px;">
       <button id="bankFemaleBtn" type="button" class="act" onclick="setGenderBank('female')">👩 女声角色 (青/中/老年女)</button>
       <button id="bankMaleBtn" type="button" class="act" onclick="setGenderBank('male')">👨 男声角色 (青/中/老年男)</button>
@@ -287,11 +294,11 @@ TOUCH_UI_HTML = """<!doctype html>
   </div>
 
 <script>
-const UI_VER = "20261225-v12";
+const UI_VER = "20261225-v15";
 let _actionSeq = 0;
 let _lastActionAt = 0;
 let _pollBusy = false;
-let state = { ic_mode: true, gender_bank: "female", active_slot: "girl_young", slots: [], custom_sts_enabled: false, custom_voice_id: "", emotion_enabled: false, emotion_slider: 0, has_audition_clip: false };
+let state = { ic_mode: true, gender_bank: "female", speaker_profile: "female", denoise_enabled: false, active_slot: "girl_young", slots: [], custom_sts_enabled: false, custom_voice_id: "", emotion_enabled: false, emotion_slider: 0, has_audition_clip: false };
 let _volDraggingUntil = 0;
 let targetGender = "male";
 let selectedStyleKey = "male_young";
@@ -527,6 +534,21 @@ function render() {
 
   document.getElementById("micOnboardBtn").className = "act" + (state.mic_source === "auto" ? " sel" : "");
   document.getElementById("micHeadsetBtn").className = "act" + (state.mic_source === "headset" ? " sel" : "");
+  const spkProf = state.speaker_profile || "female";
+  const spkFBtn = document.getElementById("spkFemaleBtn");
+  const spkMBtn = document.getElementById("spkMaleBtn");
+  if (spkFBtn && spkMBtn) {
+    spkFBtn.className = "act" + (spkProf === "female" ? " sel" : "");
+    spkMBtn.className = "act" + (spkProf === "male" ? " sel" : "");
+    spkFBtn.textContent = (spkProf === "female" ? "✓ " : "") + "🗣️ 我是女声";
+    spkMBtn.textContent = (spkProf === "male" ? "✓ " : "") + "🗣️ 我是男声";
+  }
+  const dnOn = Boolean(state.denoise_enabled);
+  const dnBtn = document.getElementById("denoiseBtn");
+  if (dnBtn) {
+    dnBtn.className = "act" + (dnOn ? " sel" : "");
+    dnBtn.textContent = dnOn ? "🧼 实时降噪: 开启" : "🧼 实时降噪: 关闭";
+  }
   const fBankBtn = document.getElementById("bankFemaleBtn");
   const mBankBtn = document.getElementById("bankMaleBtn");
   fBankBtn.className = "act" + (state.gender_bank === "female" ? " sel" : "");
@@ -545,20 +567,13 @@ function render() {
     customBar.style.display = "none";
   }
 
-  const neuralSet = new Set(state.npu_slots || []);
   const grid = document.getElementById("slots");
   grid.innerHTML = "";
   for (const s of state.slots) {
     if (s.slot_id === state.active_slot) document.getElementById("activeName").textContent = s.name;
     const el = document.createElement("button");
     el.className = "slot" + (s.slot_id === state.active_slot ? " active" : "");
-    const isNeural = neuralSet.has(s.slot_id);
-    const pTxt = s.slot_id === "pop_harmony" ? "自适应主唱 + 三声部流行和声"
-      : (s.slot_id === "custom_forged"
-          ? (state.custom_voice_id ? (emoOn ? "🔥 自捏真声 · ASR 情感演绎 TTS" : "☁️ 自捏真声 · 原词同传 STS (零端侧怪音)") : "未挂载自捏声线（请用下方工作台生成或选择）")
-          : isNeural ? `⚡ 真 RVC v2 神经模型 (${s.register_hz || ''}Hz · 保留旋律可唱歌)`
-          : s.register_hz ? `Khadas 端侧滤镜 (${s.register_hz} Hz)` : "待配置声线");
-    el.innerHTML = `<span>${s.name}</span><small>${pTxt}</small>`;
+    el.innerHTML = `<span>${s.name}</span>`;
     el.onclick = async () => {
       _markAction();
       state.active_slot = s.slot_id;
@@ -685,6 +700,23 @@ async function toggleSystemBlackHole() {
   const sysIn = (state.mac_audio && state.mac_audio.system_default_input) || "";
   const isBh = sysIn.toLowerCase().includes("blackhole");
   await applyMacRouting({hijack_system_mic: !isBh});
+}
+async function setSpeakerProfile(profile) {
+  _markAction();
+  state.speaker_profile = profile;
+  render();
+  const r = await fetch("/api/speaker_profile", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({profile})});
+  state = await r.json();
+  render();
+}
+async function toggleDenoise() {
+  _markAction();
+  const nextDn = !Boolean(state.denoise_enabled);
+  state.denoise_enabled = nextDn;
+  render();
+  const r = await fetch("/api/denoise", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({enabled: nextDn})});
+  state = await r.json();
+  render();
 }
 async function setGenderBank(bank) {
   _markAction();
@@ -882,7 +914,7 @@ class DockStateController:
             try:
                 from edge.rvc_mps_worker import MacMpsRvcWorker
 
-                self.npu_rvc = MacMpsRvcWorker(block_ms=180, target_sr=48000)
+                self.npu_rvc = MacMpsRvcWorker(block_ms=160, target_sr=48000)
                 live_neural_slots = set(self.npu_rvc.loaded_slots())
                 print("[voice-dock-mac] Initialized Applio MPS RVC v2 engine (.pth):", sorted(live_neural_slots))
             except Exception as mps_exc:
@@ -982,6 +1014,7 @@ class DockStateController:
         self._mac_cached_outputs: List[Dict[str, Any]] = []
         self._mac_cached_has_bh: bool = False
         self._mac_last_sig: tuple[Any, ...] = ()
+        self._mac_hotplug_pending_hits: int = 0
 
         self._sync_wound_targets()
         if start_audio:
@@ -1179,21 +1212,25 @@ class DockStateController:
             and self.npu_rvc.has_slot(slot_id)
             and hasattr(self.npu_rvc, "convert_utterance_48k")
         ):
-            from edge.dsp_pipeline import _biquad_filter, _biquad_highpass_coeffs, estimate_f0_yin
+            from edge.dsp_pipeline import RealtimeRnnoiseVad, _biquad_filter, _biquad_highpass_coeffs
 
             hp_b, hp_a = _biquad_highpass_coeffs(70.0, 48000)
             dry_clean, _ = _biquad_filter(raw_48k, hp_b, hp_a, np.zeros(2, dtype=np.float64))
-            ds12 = dry_clean[::4]
-            f0s = [
-                f for off in range(0, max(0, len(ds12) - 600), 300)
-                if 75.0 <= (f := estimate_f0_yin(ds12[off : off + 600], sr=12000, fmin=75.0, fmax=360.0)) <= 360.0
-            ]
-            clip_f0 = float(np.median(f0s)) if f0s else (self.pipeline.speaker_f0_hz or 210.0)
-            target_f0 = self.pipeline.target_rvc_f0_hz(slot_id)
-            raw_key = float(np.clip(12.0 * np.log2(max(target_f0, 65.0) / max(clip_f0, 65.0)), -12.0, 12.0))
-            if slot_id == "goblin" and gender_bank == "female":
-                raw_key = float(np.clip(raw_key, 9.0, 12.0))
-            f0_key = int(round(raw_key)) + int(round(wt["pitch_delta_st"]))
+            if self.pipeline.denoise_enabled:
+                offline_rnn = RealtimeRnnoiseVad(48000)
+                cleaned_frames: List[np.ndarray] = []
+                for off in range(0, len(dry_clean), 480):
+                    seg = dry_clean[off : off + 480]
+                    if len(seg) < 480:
+                        seg_pad = np.pad(seg, (0, 480 - len(seg)))
+                        c_seg, _, _ = offline_rnn.process(seg_pad, enabled=True)
+                        cleaned_frames.append(c_seg[: len(seg)])
+                    else:
+                        c_seg, _, _ = offline_rnn.process(seg, enabled=True)
+                        cleaned_frames.append(c_seg)
+                dry_clean = np.concatenate(cleaned_frames) if cleaned_frames else dry_clean
+            # Deterministic, mic-invariant semitone shift matching live RVC headphones 100%
+            f0_key = int(self.pipeline.compute_neural_rvc_key(slot_id)) + int(round(wt["pitch_delta_st"]))
             out_48k = self.npu_rvc.convert_utterance_48k(dry_clean, slot_id=slot_id, pitch_shift_st=float(f0_key))
             out_48k = self.pipeline.apply_offline_slot_fx(out_48k, self.pipeline.slots[slot_id])
             out_48k = np.clip(out_48k / max(0.35, self.pipeline.output_gain), -0.92, 0.92).astype(np.float32)
@@ -1204,6 +1241,8 @@ class DockStateController:
         # Otherwise run a fresh clean Khadas EdgeVoicePipeline over the captured dry audio
         sim_pipe = EdgeVoicePipeline(sample_rate=48000)
         sim_pipe.gender_bank = gender_bank
+        sim_pipe.speaker_profile = self.pipeline.speaker_profile
+        sim_pipe.denoise_enabled = self.pipeline.denoise_enabled
         sim_pipe.slots[slot_id] = self.pipeline.slots[slot_id]
         sim_pipe.active_slot_id = slot_id
         sim_pipe.set_wound_targets(wt["pitch_delta_st"], wt["tremor_boost"], wt["reverb_boost"])
@@ -1322,7 +1361,7 @@ class DockStateController:
             subprocess.run(["amixer", "-c", str(card), "sset", "Mic", "0%", "mute"], capture_output=True)
 
     def _mac_hotplug_watchdog(self) -> None:
-        """Single-threaded low-frequency CoreAudio monitor (3.0s cadence, zero subprocess storms inside HTTP requests)."""
+        """Single-threaded low-frequency CoreAudio monitor (3.0s cadence, debounced to prevent Bluetooth stream thrashing)."""
         while True:
             time.sleep(3.0)
             try:
@@ -1330,6 +1369,19 @@ class DockStateController:
                 cur_sys_out = get_macos_default_output_name()
                 cur_outs = list_macos_output_names()
                 cur_ins = list_macos_input_names()
+                if cur_sys_in and self.mic_source != "headset":
+                    # If macOS auto-switched Default Input onto newly connected AirPods/Bluetooth headset (24kHz HFP),
+                    # release it back to built-in Mac mic immediately without interrupting our active streams!
+                    from edge.coreaudio_duplex import is_bluetooth_headset_name
+
+                    if is_bluetooth_headset_name(cur_sys_in) and "blackhole" not in cur_sys_in.lower():
+                        builtin_name = next(
+                            (n for n in cur_ins if ("macbook" in n.lower() or "built-in" in n.lower() or "内置" in n.lower()) and not is_bluetooth_headset_name(n)),
+                            "",
+                        )
+                        if builtin_name and set_macos_default_input(builtin_name):
+                            print(f"[voice-dock-mac] Released Bluetooth HFP system input ({cur_sys_in!r} -> {builtin_name!r}) to preserve 48kHz A2DP output")
+                            cur_sys_in = builtin_name
                 self._mac_last_sys_in = cur_sys_in or self._mac_last_sys_in
                 with self._audio_lifecycle_lock:
                     runner = self.runner
@@ -1355,17 +1407,38 @@ class DockStateController:
                         and "blackhole" not in cur_sys_out.lower()
                     )
                     if healthy and not out_changed and not topo_changed:
+                        self._mac_hotplug_pending_hits = 0
                         continue
+
+                    # Require 2 consecutive 3.0s polls for topology/default-output transitions while stream is healthy,
+                    # preventing transient Bluetooth A2DP/HFP handshakes from tearing down CoreAudio repeatedly.
+                    if healthy:
+                        self._mac_hotplug_pending_hits += 1
+                        if self._mac_hotplug_pending_hits < 2:
+                            continue
+                    self._mac_hotplug_pending_hits = 0
+
                     if out_changed:
                         print(f"[voice-dock-mac] macOS default output changed ({self._mac_last_sys_out!r} -> {cur_sys_out!r}), following newly connected headphones...")
                         self.mac_preferred_out = ""
                         self._mac_last_sys_out = cur_sys_out
                     elif topo_changed:
-                        print("[voice-dock-mac] CoreAudio device list changed, refreshing PortAudio...")
                         if self.mac_preferred_out and cur_outs and not any(self.mac_preferred_out.lower() in n.lower() for n in cur_outs):
                             self.mac_preferred_out = ""
                         if self.mac_preferred_in not in ("", "auto") and cur_ins and not any(self.mac_preferred_in.lower() in n.lower() for n in cur_ins):
                             self.mac_preferred_in = "auto"
+                        # If our pinned active input & monitor devices are both still present and healthy, skip disruptive stream restart!
+                        cur_in_sig, cur_mon_sig, _ = self._mac_last_sig if len(self._mac_last_sig) == 3 else ("", "", "")
+                        if (
+                            healthy
+                            and not out_changed
+                            and cur_in_sig in cur_ins
+                            and (not cur_mon_sig or cur_mon_sig in cur_outs)
+                        ):
+                            self._mac_last_out_set = cur_outs
+                            self._mac_last_in_set = cur_ins
+                            continue
+                        print("[voice-dock-mac] CoreAudio active device topology changed, refreshing PortAudio...")
                     else:
                         print("[voice-dock-mac] Audio stream stopped or errored, attempting self-heal...")
 
@@ -1394,6 +1467,11 @@ class DockStateController:
             self._mac_last_out_set = list_macos_output_names() or self._mac_last_out_set
             self._mac_last_in_set = list_macos_input_names() or self._mac_last_in_set
             ins, outs = list_mac_devices()
+            if self.mic_source != "headset":
+                released_in = release_bluetooth_hfp_input(ins, self._mac_last_sys_in)
+                if released_in:
+                    print(f"[voice-dock-mac] Switched macOS Default Input off Bluetooth headset -> {released_in!r} (48kHz A2DP preserved)")
+                    self._mac_last_sys_in = released_in
             self._mac_cached_inputs = [
                 {"index": d.index, "name": d.name, "dedicated": d.is_dedicated_mic}
                 for d in ins if not d.is_virtual
@@ -1592,7 +1670,7 @@ class DockStateController:
                 return float(preshift_arg)
             except ValueError:
                 pass
-        spk_female = (self.pipeline.gender_bank == "female") or (self.pipeline.speaker_f0_hz >= 170.0)
+        spk_female = (self.pipeline.speaker_profile == "female")
         g = (target_gender or "male").lower()
         if g == "male" and spk_female:
             return -4.5
@@ -1621,10 +1699,12 @@ class DockStateController:
         with self.lock:
             vis = self.pipeline.visible_slots()
             return {
-                "ui_version": "20261225-v12",
+                "ui_version": "20261225-v15",
                 "platform": sys.platform,
                 "ic_mode": self.pipeline.crossfader.target_ic,
                 "gender_bank": self.pipeline.gender_bank,
+                "speaker_profile": self.pipeline.speaker_profile,
+                "denoise_enabled": self.pipeline.denoise_enabled,
                 "swap_dir": "m2f" if self.pipeline.gender_bank == "male" else "f2m",
                 "active_slot": self.pipeline.active_slot_id,
                 "emotion_enabled": self.pipeline.emotion_enabled,
@@ -1679,6 +1759,8 @@ class DockStateController:
                 "npu_slots": sorted(self.pipeline.neural_slots),
                 "timbre_lock_slots": sorted(self._timbre_lock_slots),
                 "npu_infer_ms": round(self.npu_rvc.last_infer_ms, 1) if self.npu_rvc else 0.0,
+                "rvc_buffer_ms": getattr(self.npu_rvc, "buffer_ms", None),
+                "rvc_block_ms": getattr(self.npu_rvc, "block_ms", None),
                 "npu_underruns": int(self.npu_rvc.underruns) if self.npu_rvc else 0,
                 "ts": time.time(),
             }
@@ -1798,6 +1880,16 @@ def make_handler(ctrl: DockStateController):
             if self.path == "/api/gender_bank":
                 with ctrl.lock:
                     ctrl.pipeline.set_gender_bank(str(data.get("bank", "female")))
+                self._send_json(ctrl.snapshot())
+                return
+            if self.path == "/api/speaker_profile":
+                with ctrl.lock:
+                    ctrl.pipeline.set_speaker_profile(str(data.get("profile", "female")))
+                self._send_json(ctrl.snapshot())
+                return
+            if self.path == "/api/denoise":
+                with ctrl.lock:
+                    ctrl.pipeline.set_denoise_enabled(bool(data.get("enabled", True)))
                 self._send_json(ctrl.snapshot())
                 return
             if self.path == "/api/swap_dir":

@@ -10,6 +10,7 @@ models/*.rknn
 models/*.pth
 models/*.index
 models/.coreml_cache/
+models/last_custom_voice.json
 data/recordings/
 data/custom_voices/
 .env

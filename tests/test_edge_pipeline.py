@@ -19,14 +19,13 @@ def test_controller_initializes_with_same_gender_age_tiers():
     assert snap["ic_mode"] is True
     assert snap["gender_bank"] == "female"
     slot_ids = [s["slot_id"] for s in snap["slots"]]
-    # 3 female age tiers + 4 shared character/custom slots = 7 visible slots
+    # 3 female age tiers + 3 shared character/custom slots = 6 visible slots (husband_custom & frost_deathlord are male-only)
     assert slot_ids == [
         "girl_young",
         "woman_middle",
         "woman_elder",
         "goblin",
         "pop_harmony",
-        "husband_custom",
         "custom_forged",
     ]
 
@@ -36,6 +35,7 @@ def test_controller_initializes_with_same_gender_age_tiers():
     snap_male = ctrl.snapshot()
     male_ids = [s["slot_id"] for s in snap_male["slots"]]
     assert male_ids[:4] == ["man_young", "man_middle", "man_elder", "frost_deathlord"]
+    assert "husband_custom" in male_ids
     assert snap_male["active_slot"] == "man_young"
 
 

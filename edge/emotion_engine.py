@@ -817,7 +817,7 @@ class EmotionEngine:
                 rvc_shift = -1.0
             else:
                 rvc_shift = 0.0
-            out = rvc_worker.convert_utterance_48k(out, slot_id=sid, pitch_shift_st=rvc_shift)
+            out = rvc_worker.convert_utterance_48k(out, slot_id=sid, pitch_shift_st=rvc_shift - 2 if sid == "husband_custom" else rvc_shift)
             if sid == "frost_deathlord" and post_fx_fn is not None:
                 out = post_fx_fn(out)
         elif post_fx_fn is not None and not slot.elevenlabs_voice_id:

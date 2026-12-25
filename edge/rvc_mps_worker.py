@@ -30,6 +30,7 @@ import numpy as np
 
 DEFAULT_RVC_LAB_DIR = Path("/Users/eranthe/Documents/audio/local-vc-bench/rvc-lab")
 DEFAULT_APPLIO_DIR = DEFAULT_RVC_LAB_DIR / "Applio"
+REPO_RVC_MODELS_DIR = Path(__file__).resolve().parent.parent / "models" / "rvc"
 
 # Natural training-register F0 centers (Hz) for each RVC v2 character checkpoint.
 # Used to compute a stable, melody-preserving semitone shift (`f0_up_key`) from the
@@ -38,12 +39,12 @@ RVC_SLOT_TARGET_F0_HZ: Dict[str, float] = {
     "goblin": 296.0,          # Trained goblin_20e_160s.pth median F0 = 296.5 Hz
     "husband_custom": 120.0,  # Trained husband_voice_50e_1000s.pth (8769 default -10st from ~210Hz female)
     "frost_deathlord": 120.0, # Trained lich_king_30e_330s.pth deep undead lord
-    "girl_young": 305.0,      # 少女 · 萝莉音 (MiniMax qiaopi_mengmei)
-    "woman_middle": 215.0,    # 熟女 · 御姐音 (MiniMax Mature_Woman)
-    "woman_elder": 195.0,     # 老妪 · 慈祥老奶 (MiniMax Kind-hearted_Elder)
-    "man_young": 236.0,       # 少年 · 清澈正太 (MiniMax clever_boy)
-    "man_middle": 116.0,      # 中年 · 冷峻低沉男 (MiniMax lengdan_xiongzhang)
-    "man_elder": 175.2,       # 老者 · 沧桑老头 (BV1KZnhzqEvD 老爹干声实测中位基频 175.2Hz)
+    "girl_young": 304.9,      # 少女 · 萝莉音 (MiniMax qiaopi_mengmei 实测中位基频 304.9Hz)
+    "woman_middle": 231.5,    # 熟女 · 御姐音 (MiniMax Mature_Woman 实测中位基频 231.5Hz)
+    "woman_elder": 193.5,     # 老妪 · 慈祥老奶 (MiniMax Kind-hearted_Elder 实测中位基频 193.5Hz)
+    "man_young": 233.6,       # 少年 · 清澈正太 (MiniMax clever_boy 实测中位基频 233.6Hz)
+    "man_middle": 110.9,      # 中年 · 冷峻低沉男 (MiniMax lengdan_xiongzhang 实测中位基频 110.9Hz)
+    "man_elder": 132.0,       # 老者 · 沧桑老头 (沉稳老年男声基频 ~132Hz，避免 175Hz 偏尖细)
 }
 
 _EPOCH_RE = re.compile(r"_(\d+)e_(\d+)s\.pth$", re.IGNORECASE)
@@ -74,31 +75,34 @@ def _pick_best_pth(directory: Path) -> Optional[str]:
 def discover_trained_pth_models(
     applio_dir: Path = DEFAULT_APPLIO_DIR,
     rvc_lab_dir: Path = DEFAULT_RVC_LAB_DIR,
+    repo_rvc_dir: Path = REPO_RVC_MODELS_DIR,
 ) -> Dict[str, str]:
     """Discover all trained `.pth` checkpoints mapped to Voice Dock `slot_id`s."""
     found: Dict[str, str] = {}
     logs_dir = applio_dir / "logs"
     models_dir = rvc_lab_dir / "models"
 
-    # Legacy folder aliases -> Voice Dock slot_id
+    # Legacy folder aliases + in-repo `models/rvc/<slot_id>` -> Voice Dock slot_id
     search_dirs: Dict[str, List[Path]] = {
-        "goblin": [logs_dir / "goblin", models_dir / "goblin"],
+        "goblin": [repo_rvc_dir / "goblin", logs_dir / "goblin", models_dir / "goblin"],
         "husband_custom": [
+            repo_rvc_dir / "husband_custom",
             models_dir / "husband_voice",
             logs_dir / "husband_voice",
             logs_dir / "husband_custom",
         ],
         "frost_deathlord": [
+            repo_rvc_dir / "frost_deathlord",
             logs_dir / "lich_king",
             logs_dir / "frost_deathlord",
             models_dir / "lich_king",
         ],
-        "girl_young": [logs_dir / "girl_young", models_dir / "girl_young"],
-        "woman_middle": [logs_dir / "woman_middle", models_dir / "woman_middle"],
-        "woman_elder": [logs_dir / "woman_elder", models_dir / "woman_elder"],
-        "man_young": [logs_dir / "man_young", models_dir / "man_young"],
-        "man_middle": [logs_dir / "man_middle", models_dir / "man_middle"],
-        "man_elder": [logs_dir / "man_elder", models_dir / "man_elder"],
+        "girl_young": [repo_rvc_dir / "girl_young", logs_dir / "girl_young", models_dir / "girl_young"],
+        "woman_middle": [repo_rvc_dir / "woman_middle", logs_dir / "woman_middle", models_dir / "woman_middle"],
+        "woman_elder": [repo_rvc_dir / "woman_elder", logs_dir / "woman_elder", models_dir / "woman_elder"],
+        "man_young": [repo_rvc_dir / "man_young", logs_dir / "man_young", models_dir / "man_young"],
+        "man_middle": [repo_rvc_dir / "man_middle", logs_dir / "man_middle", models_dir / "man_middle"],
+        "man_elder": [repo_rvc_dir / "man_elder", logs_dir / "man_elder", models_dir / "man_elder"],
     }
 
     for slot_id, dirs in search_dirs.items():
@@ -123,11 +127,12 @@ class MacMpsRvcWorker:
         self,
         slot_pths: Optional[Dict[str, str]] = None,
         applio_dir: str = str(DEFAULT_APPLIO_DIR),
-        block_ms: int = 180,
+        block_ms: int = 160,
         target_sr: int = 48000,
     ) -> None:
         os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
-        os.environ.setdefault("OMP_NUM_THREADS", "4")
+        # Applio Darwin optimum: single OpenMP thread prevents CPU spin-wait contention with CoreAudio & MPS
+        os.environ["OMP_NUM_THREADS"] = "1"
 
         self.applio_dir = os.path.abspath(applio_dir)
         if not os.path.isdir(self.applio_dir):
@@ -135,10 +140,14 @@ class MacMpsRvcWorker:
 
         self.target_sr = int(target_sr)
         self.block_ms = int(block_ms)
-        self.block_frame = int(self.target_sr * self.block_ms / 1000)  # 8640 @ 180ms, 48kHz
-        self.prime_frames = int(self.block_frame * 1.45)  # Cushion absorbs MPS jitter with zero underruns
+        self.block_frame = int(self.target_sr * self.block_ms / 1000)  # 7680 @ 160ms, 48kHz
+        # Fixed 45ms jitter cushion prepended on initial prime so steady-state callbacks never hit 0-buffer re-prime stalls
+        self._cushion_frames = int(0.045 * self.target_sr)
+        self.buffer_ms = int(round(1000.0 * (self.block_frame + self._cushion_frames) / self.target_sr))
         self.max_in_frames = self.block_frame * 2
-        self.max_out_frames = self.block_frame * 3
+        self.max_out_frames = self.block_frame * 2 + self._cushion_frames * 2
+        self._silence_tail_blocks = 0
+        self._empty_streak = 0
 
         discovered = discover_trained_pth_models(Path(self.applio_dir), Path(self.applio_dir).parent)
         if slot_pths:
@@ -213,12 +222,12 @@ class MacMpsRvcWorker:
         vc = VoiceChanger(
             block_frame=self.block_frame,
             cross_fade_overlap_size=0.05,
-            extra_convert_size=0.45,
+            extra_convert_size=0.50,
             model_path=first_pth,
             index_path="",
             f0_method="fcpe",
             embedder_model="contentvec",
-            silent_threshold=-58,
+            silent_threshold=-52,
             vad_enabled=False,
         )
         self._vc = vc
@@ -359,6 +368,7 @@ class MacMpsRvcWorker:
                 self._in_buf = np.zeros(0, dtype=np.float32)
                 self._out_buf = np.zeros(0, dtype=np.float32)
                 self._primed = False
+                self._empty_streak = 0
                 self._last_out_sample = 0.0
 
         self.pitch_shift_st = float(pitch_shift_st)
@@ -372,26 +382,35 @@ class MacMpsRvcWorker:
                 self._event.set()
 
             if not self._primed:
-                if self._out_buf.shape[0] >= self.prime_frames:
+                if self._out_buf.shape[0] >= self.block_frame:
+                    # Prepend fixed 45ms cushion once so steady-state 160ms block arrivals always have +45ms margin
+                    self._out_buf = np.concatenate(
+                        (np.zeros(self._cushion_frames, dtype=np.float32), self._out_buf)
+                    )
                     self._primed = True
+                    self._empty_streak = 0
                 else:
                     return np.zeros(n, dtype=np.float32)
 
             if self._out_buf.shape[0] >= n:
+                self._empty_streak = 0
                 out = self._out_buf[:n].copy()
                 self._out_buf = self._out_buf[n:]
                 self._last_out_sample = float(out[-1]) if n else 0.0
                 return out
 
-            # Smooth 2ms edge ramp to zero on rare underrun so speakers never click
+            # Smooth 1.5ms edge ramp to zero on transient jitter; only re-prime if starved for >= 60ms consecutively!
             self.underruns += 1
-            self._primed = False
+            self._empty_streak += 1
+            if self._empty_streak >= 6:
+                self._primed = False
+                self._empty_streak = 0
             out = np.zeros(n, dtype=np.float32)
             avail = self._out_buf.shape[0]
             if avail > 0:
                 out[:avail] = self._out_buf
                 self._out_buf = np.zeros(0, dtype=np.float32)
-                fade = min(avail, 96)
+                fade = min(avail, 72)
                 out[avail - fade : avail] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
             elif abs(self._last_out_sample) > 1e-4:
                 fade = min(n, 64)
@@ -425,12 +444,35 @@ class MacMpsRvcWorker:
 
                 t0 = time.perf_counter()
                 try:
-                    # Exact 8769 gentle pre-RVC leveler so quiet consonants (p/t/k/s/sh/x) stay crisp without noise-gate chopping
                     b_peak = float(np.max(np.abs(chunk)))
-                    if 0.0015 < b_peak < 0.20:
-                        chunk_in = np.clip(chunk * min(3.2, 0.28 / b_peak), -0.95, 0.95).astype(np.float32)
+                    rms = float(np.sqrt(np.mean(chunk * chunk)))
+                    # Idle-silence fast path: when RNNoise VAD gate closes (`rms < 0.0008`), flush 1 tail block
+                    # then bypass MPS GPU completely (0% idle GPU compute & 0% chance of RVC noise hallucinations!)
+                    if b_peak < 0.0012 or rms < 0.0006:
+                        self._silence_tail_blocks += 1
+                        if self._silence_tail_blocks >= 2:
+                            if self._silence_tail_blocks == 2:
+                                with self._gpu_lock:
+                                    self._reset_streaming_buffers_locked()
+                            out_chunk = np.zeros(self.block_frame, dtype=np.float32)
+                            self.last_infer_ms = 0.0
+                            with self._fifo_lock:
+                                if sid == self.active_slot_id:
+                                    combined = np.concatenate((self._out_buf, out_chunk))
+                                    if combined.shape[0] > self.max_out_frames:
+                                        combined = combined[-self.max_out_frames :]
+                                    self._out_buf = combined
+                            continue
+                        chunk_in = np.zeros(self.block_frame, dtype=np.float32)
                     else:
-                        chunk_in = chunk
+                        self._silence_tail_blocks = 0
+                        # Exact earliest RVC / 8769 gentle quiet-mic boost: lifts quiet speech without squashing dynamic Goblin cadence
+                        if 0.0018 < b_peak < 0.24 and rms > 0.005:
+                            weight = min(1.0, max(0.0, (rms - 0.005) / 0.016))
+                            gain = 1.0 + weight * (min(2.2, 0.26 / b_peak) - 1.0)
+                            chunk_in = (chunk * gain).astype(np.float32)
+                        else:
+                            chunk_in = chunk
 
                     with self._gpu_lock, self._torch.no_grad():
                         if not self._mount_slot_locked(sid, reset_buffers=True):
@@ -454,6 +496,8 @@ class MacMpsRvcWorker:
                 self.last_infer_ms = (time.perf_counter() - t0) * 1000.0
 
                 with self._fifo_lock:
+                    if sid != self.active_slot_id:
+                        continue
                     combined = np.concatenate((self._out_buf, out_chunk))
                     if combined.shape[0] > self.max_out_frames:
                         combined = combined[-self.max_out_frames :]
